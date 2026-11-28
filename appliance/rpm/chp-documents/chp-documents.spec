@@ -1,6 +1,6 @@
 Name:           chp-documents
 Version:        0.1.0
-Release:        15.chp%{?dist}
+Release:        16.chp%{?dist}
 Summary:        CyberHygiene documents role: NextCloud units, egress containment, web/PHP config, backup, cert renewal, nightly tag check, checks 77-79 and 81
 License:        Apache-2.0
 Vendor:         The CyberHygiene Project
@@ -175,6 +175,10 @@ if [ -x /usr/sbin/fagenrules ]; then /usr/sbin/fagenrules --load >/dev/null 2>&1
 %dir %attr(0700,root,root) %{_localstatedir}/lib/chp-docs/unfinished
 
 %changelog
+* Sat Nov 28 2026 The CyberHygiene Project - 0.1.0-16.chp
+- P3-D6: the guard also covers /index.php/ocsapp/apps/chp_ledger/, a second address NextCloud serves the app on (it
+  passed 0.1.0-15's rules). The rules now name the app under any entry point except WebDAV. 0.1.0-15 was not released.
+
 * Sat Nov 28 2026 The CyberHygiene Project - 0.1.0-15.chp
 - P3-D6: a declared length of 2147483648 or more passed the -gt test (32-bit compare); any 10-digit length is now 413.
   Found in the lab proof of 0.1.0-14, which was not released.

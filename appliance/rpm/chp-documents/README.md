@@ -28,7 +28,8 @@ restart. A stray group on CUI, FCI or Archive is removed together with its ACL r
 
 * **Request size on the ledger route.** A publish (content + reader PDF) is at most 64 MiB decoded; chp_ledger
   refuses anything larger with 413 before it spools anything: the app's own 64 MiB check stays. httpd refuses first:
-  rewrite rules in `chp-nextcloud.conf` answer 413 on `/ocs/v[12].php/apps/chp_ledger/` when the declared length is
+  rewrite rules in `chp-nextcloud.conf` answer 413 on the app (`/ocs/v[12].php/apps/chp_ledger/` and
+  `/index.php/ocsapp/apps/chp_ledger/`; WebDAV paths are not touched) when the declared length is
   over 96 MiB, and 411 when no length is declared (chunked, or a POST/PUT/PATCH without Content-Length). This replaces
   `LimitRequestBody`, which never took effect under the php-fpm handler (P3-D6). A package upgrade restarts httpd (it is bound to the egress unit).
 * **Egress.** Table `inet chp_nextcloud_egress` matches the socket owner `apache`: loopback and the server address

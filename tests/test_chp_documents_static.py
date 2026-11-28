@@ -112,7 +112,7 @@ def test_monitor_checks_and_units_in_spec():
     for n in ("77-nextcloud-services.sh", "78-nextcloud-cert.sh", "79-nextcloud-egress.sh", "81-documents-tags.sh",
               "82-docs-ledger.sh"):
         assert f"/usr/lib/chp/monitor.d/{n}" in SPEC.replace("%{_prefix}", "/usr")
-    assert "Requires:" in SPEC and "nextcloud-chp" in SPEC and "Release:        15.chp%{?dist}" in SPEC
+    assert "Requires:" in SPEC and "nextcloud-chp" in SPEC and "Release:        16.chp%{?dist}" in SPEC
     for p in ("/etc/chp/nextcloud-egress-addr.nft", "/etc/httpd/conf.d/chp-nextcloud-lan.inc", "/etc/pki/nextcloud"):
         assert p in SPEC.split("%install")[0], p      # rendered paths documented in %description
     assert (D / "README.md").exists() and "CUI" in (D / "README.md").read_text()
@@ -122,7 +122,7 @@ def test_spec_scriptlets_state_dir_and_backup_umask():
     assert "%systemd_post chp-nextcloud-egress.service" in SPEC and "%systemd_preun" in SPEC
     assert "%systemd_postun_with_restart chp-nextcloud-egress.service" in SPEC
     assert re.search(r"%triggerin -- httpd, mod_ssl\n.*nextcloud-httpd-stock-off", SPEC)
-    assert "/var/lib/chp/documents" in SPEC.replace("%{_sharedstatedir}", "/var/lib") and "Release:        15.chp" in SPEC
+    assert "/var/lib/chp/documents" in SPEC.replace("%{_sharedstatedir}", "/var/lib") and "Release:        16.chp" in SPEC
     assert "UMask=0077" in t("chp-nextcloud-backup.service")
     assert "chmod 0700 \"$docs_sd\"" in t("chp-documents-lib.sh") and "/var/lib/chp/documents" in t("chp-documents-lib.sh")
 
@@ -272,6 +272,22 @@ def test_d10_restore_refreshes_the_config_php_trust_entry_after_its_last_occ_cal
     assert "chp-site documents trust" in readme
 
 
+def test_ledger_guard_matches_every_way_into_the_app_and_no_file_upload():          # final review, 0.7.0-update2
+    """NextCloud serves chp_ledger's OCS routes through /ocs/v1.php, /ocs/v2.php AND /index.php/ocsapp (lab: the last
+    one passed the first guard). The guard names the app, not the front controller; WebDAV paths stay free."""
+    pats = {ln.split()[1] for ln in t("nextcloud-httpd.conf").splitlines()
+            if ln.strip().startswith("RewriteRule") and "chp_ledger" in ln}
+    assert len(pats) == 1
+    pat = re.compile(pats.pop())                       # httpd matches the decoded path with slashes merged
+    a = "/apps/chp_ledger/api/v1/request"
+    for front in ("/ocs/v1.php", "/ocs/v2.php", "/index.php/ocsapp", "/index.php", "/ocs/v2"):
+        assert pat.search(front + a), front
+    for p in ("/remote.php/dav/files/lab01/apps/chp_ledger/big.bin", "/public.php/dav/files/tok/apps/chp_ledger/x",
+              "/remote.php/webdav/apps/chp_ledger/x", "/index.php/apps/files/ajax/upload", "/index.php/apps/chp_ledger_x/y",
+              "/status.php"):
+        assert not pat.search(p), p
+
+
 def test_ledger_route_body_limit_covers_the_publish_cap_and_nothing_else():          # P3-D6, 0.7.0-update2
     """chp_ledger's publish carries content + pdf_content as base64, together at most 64 MiB decoded (MAX_CONTENT):
     4/3 of that is 85.33 MiB of base64 (MAX_B64), plus a few kB of JSON. 96 MiB leaves ~10 MiB of headroom. httpd's own
@@ -280,7 +296,7 @@ def test_ledger_route_body_limit_covers_the_publish_cap_and_nothing_else():     
     c = t("nextcloud-httpd.conf")
     live = [ln.strip() for ln in c.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     assert not any(ln.startswith(("LimitRequestBody", "<If ", "<LocationMatch")) for ln in live)
-    route = r"RewriteRule ^/ocs/v[12]\.php/apps/chp_ledger/ - "
+    route = r"RewriteRule ^/(?!(?:remote|public)\.php/)(?:.*/)?apps/chp_ledger/ - "
     guard = ["RewriteCond %{HTTP:Transfer-Encoding} !^$", route + "[R=411,L]",
              "RewriteCond %{REQUEST_METHOD} ^(POST|PUT|PATCH)$", "RewriteCond %{HTTP:Content-Length} ^$",
              route + "[R=411,L]",
