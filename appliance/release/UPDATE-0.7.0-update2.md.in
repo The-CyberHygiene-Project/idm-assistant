@@ -36,7 +36,18 @@ packages: if you have not applied it, read `0.7.0-update1/UPDATE.md` too). Only 
 ## Expect one AIDE alert, then accept it
 
 The next daily check reports the update. Expected changes:
-@AIDE-LIST@
+Most entries show only a new inode or time, because the package's files were rewritten.
+- **changed, server only, from `chp-documents`:** `/etc/httpd/conf.d/chp-nextcloud.conf` and
+  `/usr/share/doc/chp-documents/README.md` (new content); `chp-nextcloud-login-rewrite.inc` beside it;
+  `/etc/fapolicyd/rules.d/65-chp-nextcloud.rules`; `/usr/lib/chp/chp-documents-lib.sh`; checks 77, 78, 79, 81 and 82 in
+  `/usr/lib/chp/monitor.d/`; the `chp-docs-ledger`, `chp-documents-check`, `chp-nextcloud-*` and `nextcloud-cron` units
+  in `/usr/lib/systemd/system/`; `cert-renew-nextcloud`, `nextcloud-egress-validate` and `nextcloud-httpd-stock-off` in
+  `/usr/libexec/chp/`; `/usr/sbin/chp-nextcloud-backup`; the package's other files under
+  `/usr/share/doc/chp-documents/` and `/usr/share/licenses/chp-documents/`.
+- **changed, rewritten by the upgrade:** `/etc/httpd/conf/httpd.conf`; `ssl.conf`, `autoindex.conf`, `userdir.conf` and
+  `welcome.conf` in `/etc/httpd/conf.d/`; `chp-egress.conf` in `/etc/systemd/system/httpd.service.d/` and
+  `php-fpm.service.d/` (and the first of those folders).
+- Workstations: no change from this update. Nothing is added or removed.
 
 Anything outside this list was not made by this update: investigate it before accepting. Accept as the ISSO or a named
 delegate:
