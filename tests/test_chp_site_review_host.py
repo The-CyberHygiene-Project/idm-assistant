@@ -1,3 +1,4 @@
+import time
 import json
 import subprocess
 from pathlib import Path
@@ -126,3 +127,110 @@ def test_record_carries_when_the_add_on_was_enabled(tmp_path):
     os.utime(c, (1_799_000_000, 1_799_000_000))
     assert body(rh.host_record(host="h", now=NOW, run=fake_run, root=r))["security_since"] == 1_799_000_000
     assert body(rh.host_record(host="h", now=NOW, run=fake_run, root=tmp_path / "none"))["security_since"] is None
+
+
+# ---- Task 7: NextCloud in the daily review ----
+def docs_root(tmp_path, age_backup=3600, check_age=7200):
+    r = lab_root(tmp_path)
+    (r / "etc/chp").mkdir(parents=True)
+    (r / "etc/chp/documents.conf").write_text("ENABLED=yes\nFQDN=x\n")
+    make_cert(r / "etc/pki/nextcloud/chain.pem", 365)
+    d = r / "var/lib/chp/documents"
+    d.mkdir(parents=True)
+    (d / "backup.status").write_text(f"OK {int(NOW - age_backup)} backup 20261113T010000Z\n")
+    (d / "check.json").write_text(json.dumps({"version": 1, "epoch": int(NOW - check_age), "ok": False, "degraded": True,
+        "alerts": [{"key": "untagged:12", "text": "x"}, {"key": "untagged:13", "text": "y"}, {"key": "share:3", "text": "z"}],
+        "canary": {"public": "refused", "internal": "refused"}}))
+    (r / "var/log/nextcloud").mkdir(parents=True)
+    t = lambda s: time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(NOW - s))
+    (r / "var/log/nextcloud/audit.log").write_text("\n".join(json.dumps(e) for e in [
+        {"time": t(100), "app": "admin_audit", "message": "ShareAction from user bob on 5 to x is restricted"},
+        {"time": t(200), "app": "chp_foldertag", "message": "chp.contain.refused", "event": "chp.contain.refused"},
+        {"time": t(300), "app": "chp_foldertag", "message": "chp.contain.refused", "event": "chp.contain.refused"},
+        {"time": t(5000), "app": "admin_audit", "message": "ShareAction from user bob on 5 to x is restricted"},
+    ]) + "\nnot json\n")
+    return r
+
+
+def docs_run(argv, **kw):
+    if argv[:2] == ["systemctl", "is-active"]:
+        return SimpleNamespace(returncode=0 if argv[2] != "php-fpm" else 3, stdout="active\n" if argv[2] != "php-fpm" else "failed\n", stderr="")
+    return fake_run(argv, **kw)
+
+
+def test_documents_block_when_enabled(tmp_path):
+    b = body(rh.host_record(host="srv1", now=NOW, run=docs_run, root=docs_root(tmp_path)))
+    dc = b["documents"]
+    assert dc["svc"] == {"httpd": "active", "php-fpm": "failed", "postgresql": "active", "nextcloud-cron.timer": "active"}
+    assert dc["cert"]["na"] - dc["cert"]["nb"] > 300 * 86400
+    assert dc["bk"] == {"st": "OK", "at": int(NOW - 3600)}
+    assert dc["chk"]["kinds"] == {"untagged": 2, "share": 1} and dc["chk"]["deg"] is True and dc["chk"]["ok"] is False
+    assert dc["chk"]["can"] == ["refused", "refused"]
+    assert (dc["cr"], dc["sa"]) == (2, 1)                       # default window: the last 10 minutes
+
+
+def test_documents_counts_since_the_last_record(tmp_path):
+    r = docs_root(tmp_path)
+    rh.docs_cursor_save(r, NOW - 6000)
+    assert body(rh.host_record(host="srv1", now=NOW, run=docs_run, root=r))["documents"]["sa"] == 2
+
+
+def test_no_documents_block_when_off(tmp_path):
+    b = body(rh.host_record(host="h", now=NOW, run=fake_run, root=lab_root(tmp_path)))
+    assert "documents" not in b
+    r = docs_root(tmp_path / "x")
+    (r / "etc/chp/documents.conf").write_text("ENABLED=no\n")
+    assert "documents" not in body(rh.host_record(host="h", now=NOW, run=docs_run, root=r))
+
+
+def test_documents_block_size_before_and_after(tmp_path):
+    r = docs_root(tmp_path)
+    after = len(json.dumps(rh.host_record(host="srv1", now=NOW, run=docs_run, root=r)))
+    (r / "etc/chp/documents.conf").write_text("ENABLED=no\n")
+    before = len(json.dumps(rh.host_record(host="srv1", now=NOW, run=docs_run, root=r)))
+    print(f"RECORD SIZE before={before} after={after}")
+    assert after - before < 700 and after < rh.MAX_RECORD // 10
+
+
+def test_canary_refusals_are_not_share_attempts(tmp_path):
+    r = docs_root(tmp_path)
+    t = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(NOW - 50))
+    with open(r / "var/log/nextcloud/audit.log", "a") as f:
+        f.write(json.dumps({"time": t, "app": "admin_audit",
+                            "message": "ShareAction from user chp-canary on 9 to x is restricted"}) + "\n")
+        f.write(json.dumps({"time": t, "app": "admin_audit",
+                            "message": "ShareAction from user chp-canaryx on 9 to x is restricted"}) + "\n")
+    dc = body(rh.host_record(host="srv1", now=NOW, run=docs_run, root=r))["documents"]
+    assert (dc["sa"], dc["ca"]) == (2, 1)
+
+
+@pytest.mark.parametrize("which", ["check.json", "backup.status", "chain.pem"])
+def test_corrupt_documents_files_do_not_break_the_record(tmp_path, which):
+    r = docs_root(tmp_path)
+    p = r / ("etc/pki/nextcloud/chain.pem" if which == "chain.pem" else f"var/lib/chp/documents/{which}")
+    p.write_bytes(b"\xff\x00garbage {")
+    dc = body(rh.host_record(host="srv1", now=NOW, run=docs_run, root=r))["documents"]
+    assert dc[{"check.json": "chk", "backup.status": "bk", "chain.pem": "cert"}[which]] is None
+
+
+def test_docs_counts_real_share_line(tmp_path):
+    """D14 (round 4): NextCloud writes "Interaction OCP\\Interaction\\Actions\\ShareAction from user ..." (logs/53 and
+    the level-12 rows of logs/89-90), so a startswith("ShareAction") test counted every share attempt and every canary
+    refusal as 0. The messages below are the round-4 lines, verbatim."""
+    r = docs_root(tmp_path)
+    (r / "var/log/nextcloud/audit.log").write_text("")
+    t = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(NOW - 50))
+    msgs = ["Interaction OCP\\Interaction\\Actions\\ShareAction from user chp-canary on 159 to ncadmin is restricted: "
+            "Node is not shareable.",
+            "Interaction OCP\\Interaction\\Actions\\ShareAction from user chp-canary on 159 to "
+            "OCP\\Interaction\\Receivers\\LinkReceiver is restricted: Node is not shareable.",
+            "Interaction OCP\\Interaction\\Actions\\ShareAction from user lab01 on 13 to lab02 is restricted: Node is not "
+            "shareable.",
+            "Interaction OCP\\Interaction\\Actions\\ShareAction from user chp-canaryx on 81 to lab04 is restricted: Node "
+            "is not shareable.",
+            'Login successful: "chp-canary"']
+    with open(r / "var/log/nextcloud/audit.log", "a") as f:
+        for m in msgs:
+            f.write(json.dumps({"reqId": "x", "level": 1, "time": t, "user": "chp-canary", "app": "admin_audit",
+                                "message": m, "data": {"app": "admin_audit"}}) + "\n")
+    assert rh.docs_counts(r, NOW - 600, NOW) == (0, 2, 2)

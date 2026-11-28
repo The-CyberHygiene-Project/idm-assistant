@@ -1,0 +1,150 @@
+#!/bin/bash
+# CyberHygiene Project Lab Installer — based on Rocky Linux 9.
+# Not an official Rocky Linux product.
+# Rocky Linux is a trademark of the Rocky Enterprise Software Foundation.
+# chp-nextcloud-backup [backup|restore DIR|keep-days] (root; chp-nextcloud-backup.timer nightly):
+#   backup     the document ledger and its unfinished-publish records (under its shared lock) -> maintenance mode on -> pg_dump (peer auth) + rsync of the data directory and /etc/nextcloud into
+#              /backup/nextcloud/<UTC stamp>/ -> maintenance off; keeps DOCUMENTS_BACKUP_DAYS days (from
+#              /etc/chp/documents.conf, default 14); MANIFEST with sha256. The copies hold CUI: mode 0700, root only.
+#              Only a directory with a MANIFEST is a copy (MANIFEST is written last, via rename): a directory left
+#              without one by a killed run (SIGKILL skips the cleanup trap) is neither the --link-dest base nor
+#              counted toward MIN_KEEP, and is deleted at the start of the next run.
+#   restore    the reverse onto a reset server (nextcloud-chp installed, database empty or absent); verifies MANIFEST;
+#              the appender and the nightly check are stopped meanwhile (started again if they were running)
+#   keep-days  print the retention in force
+set -Eeuo pipefail
+CONF=${CHP_DOCUMENTS_CONF:-/etc/chp/documents.conf}
+B=${CHP_NC_BACKUP:-/backup/nextcloud}; D=${CHP_NC_DATA:-/data/nextcloud/data}; OCC=${CHP_OCC:-/usr/bin/occ}
+CHP_SITE=${CHP_SITE:-/usr/bin/chp-site}
+SD=${CHP_DOCS_STATE:-/var/lib/chp/documents}; MIN_KEEP=2
+# the controlled-document ledger (Plan 3): only ledger/ and unfinished/ (the durable records of publishes that never
+# ended cleanly: final review A M-1) -- never spool/ (Bearer tokens), out/, work/ or quarantine/
+LEDGER=${CHP_DOCS_LEDGER:-/var/lib/chp-docs/ledger}
+UNFINISHED=${CHP_DOCS_UNFINISHED:-/var/lib/chp-docs/unfinished}
+# what else touches the database or the ledger: stopped for a restore, started again after it if it was running
+# (final review A M-2)
+DOCS_UNITS="chp-docs-ledger.path chp-docs-ledger.service chp-documents-check.timer chp-documents-check.service"
+keep_days() {
+  local v; v=$(sed -n 's/^DOCUMENTS_BACKUP_DAYS=//p' "$CONF" 2>/dev/null | head -1)
+  case $v in ''|*[!0-9]*|0) v=14 ;; esac
+  echo "$v"
+}
+KEEP=$(keep_days)
+OCC_TIMEOUT=${CHP_OCC_TIMEOUT:-300}   # the bound on every occ maintenance:mode call that can hang (tests inject a short one)
+occ() { "$OCC" "$@"; }
+log() { logger -t chp-nextcloud-backup -- "$*" 2>/dev/null || :; echo "$*"; }
+status() { install -d -m 0700 "$SD"; printf '%s %s %s\n' "$1" "$(date +%s)" "$2" > "$SD/backup.status"; }
+# only backup directories (UTC stamp names, which sort oldest first); anything else under $B is never touched
+dirs() { find "$B" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | grep -E '/[0-9]{8}T[0-9]{6}Z$' | sort; return 0; }
+stamps() { local d; for d in $(dirs); do [ -s "$d/MANIFEST" ] && echo "$d"; done; return 0; }   # complete copies only
+partials() { local d; for d in $(dirs); do [ -s "$d/MANIFEST" ] || echo "$d"; done; return 0; }
+free_kb() { df -Pk "$B" | awk 'NR==2{print $4}'; }
+case ${1:-backup} in
+  keep-days) echo "$KEEP" ;;
+  backup)
+    install -d -m 0700 "$B"
+    { install -d -m 0700 "$SD" && exec 9> "$SD/backup.lock"; } 2>/dev/null \
+      || { log "backup FAILED: cannot open the lock $SD/backup.lock"; status FAILED "cannot open the lock $SD/backup.lock"; exit 75; }
+    flock -n 9 || { log "backup not started: another backup is running (it records the status)"; exit 75; }
+    for d in $(partials); do log "deleting the incomplete copy $d (no MANIFEST: an earlier run was killed)"; rm -rf "$d"; done
+    prev=$(stamps | tail -1)
+    # Space first: a full /backup must not stop backups forever. Each night is an rsync --link-dest incremental plus a
+    # new database dump, but we require room for a whole copy of the last one; prune the oldest (keeping at least
+    # MIN_KEEP) until it fits, else fail loudly (status FAILED -> monitor check 77 ALERT). du -sk counts the last
+    # copy's hardlinked (unchanged) files in full, so it overestimates what an incremental needs: conservative, it
+    # can only fail loudly too early, never run out of space unannounced.
+    if [ -n "$prev" ]; then
+      need=$(du -sk "$prev" | cut -f1)
+      while [ "$(free_kb)" -lt "$need" ] && [ "$(stamps | wc -l)" -gt "$MIN_KEEP" ]; do
+        old=$(stamps | head -1); log "low space on /backup: pruning the oldest copy $old"; rm -rf "$old"
+      done
+      if [ "$(free_kb)" -lt "$need" ]; then
+        log "backup FAILED: not enough space in $B ($(free_kb) kB free, last copy $need kB, only $(stamps | wc -l) copies kept)"
+        status FAILED "not enough space in $B ($(free_kb) kB free, last copy $need kB)"; exit 75
+      fi
+    fi
+    t=$(date -u +%Y%m%dT%H%M%SZ); o=$B/$t
+    # The trap (Task 14b): (a) release the ledger lock first (idempotent: it may already be closed), (b) write FAILED
+    # BEFORE any occ call (check 77 must see it even if occ hangs), (c) switch maintenance off under a time limit and
+    # carry on if that fails, (d) only then remove the half copy.
+    trap 'rc=$?; exec 8<&- 2>/dev/null || true
+          if [ $rc -ne 0 ]; then status FAILED "backup $t exited $rc" || true; fi
+          timeout "$OCC_TIMEOUT" "$OCC" maintenance:mode --off >/dev/null 2>&1 || log "backup: occ maintenance:mode --off failed or did not finish in ${OCC_TIMEOUT} s (check it by hand)"
+          if [ $rc -ne 0 ]; then rm -rf "$o"; fi' EXIT
+    install -d -m 0700 "$o"
+    # the document ledger FIRST, under its shared lock (Task 9 review M1: no half-written line is copied), and the lock
+    # released only once maintenance mode is ON (Task 11a fix round 1, I1): a publish that took the lock in a gap before
+    # maintenance mode could do its first files:put before it and the rest (or its undo) inside it, or finish so the
+    # data copy holds a file the ledger copy lacks. Now no publish starts until maintenance mode is on, and one that
+    # starts after it fails at its first occ call, before any write. The appender waits for this one rsync and the
+    # switch, never for the whole backup. rsync copies ledger.head before ledger.jsonl and the appender writes the line
+    # before the head, so the copy's head is never ahead of its ledger.
+    if [ -d "$LEDGER" ]; then
+      if [ -e "$LEDGER/ledger.jsonl" ]; then
+        exec 8<"$LEDGER/ledger.jsonl"
+        if ! flock -s -w 900 8; then
+          log "backup FAILED: the document ledger stayed locked by the appender for 15 min"; exec 8<&-; exit 75
+        fi
+      fi
+      rsync -aHAX --numeric-ids "$LEDGER/" "$o/chp-docs-ledger/"
+      if [ -d "$UNFINISHED" ]; then rsync -aHAX --numeric-ids "$UNFINISHED/" "$o/chp-docs-unfinished/"; fi
+    fi
+    # bounded (final review A, Task 9 carry): a hung occ must not hold the ledger lock all night; FAILED, the trap
+    # records it and the lock goes with this process
+    timeout "$OCC_TIMEOUT" "$OCC" maintenance:mode --on >/dev/null \
+      || { log "backup FAILED: occ maintenance:mode --on failed or did not finish in 300 s"; exec 8<&-; exit 75; }
+    exec 8<&- 2>/dev/null || true                         # the appender may run again (occ refuses in maintenance mode)
+    runuser -u postgres -- pg_dump -Fc nextcloud > "$o/nextcloud.pgdump"
+    link=(); [ -n "$prev" ] && [ -d "$prev/data" ] && link=(--link-dest="$prev/data")
+    rsync -aHAX --numeric-ids ${link[@]+"${link[@]}"} "$D/" "$o/data/"
+    rsync -aHAX --numeric-ids /etc/nextcloud/ "$o/etc-nextcloud/"
+    occ maintenance:mode --off >/dev/null
+    (cd "$o" && find . -type f ! -name MANIFEST ! -name MANIFEST.tmp -print0 | sort -z | xargs -0 sha256sum > MANIFEST.tmp && mv MANIFEST.tmp MANIFEST)
+    # retention: older than KEEP days go, but never below MIN_KEEP copies
+    n=$(stamps | wc -l)
+    for d in $(stamps); do
+      [ "$n" -gt "$MIN_KEEP" ] || break
+      if [ -n "$(find "$d" -maxdepth 0 -mtime +"$KEEP")" ]; then rm -rf "$d"; n=$((n - 1)); fi
+    done
+    trap - EXIT; status OK "backup $t"
+    log "backup $t: $(du -sh "$o" | cut -f1), $(wc -l < "$o/MANIFEST") files, keeping $KEEP days (at least $MIN_KEEP copies)" ;;
+  restore)
+    o=${2:?restore DIR}; [ -s "$o/MANIFEST" ] || { echo "no MANIFEST in $o"; exit 1; }
+    (cd "$o" && sha256sum --quiet -c MANIFEST) || { echo "MANIFEST check FAILED: not restoring"; exit 1; }
+    was=(); for u in $DOCS_UNITS; do systemctl -q is-active "$u" && was+=("$u"); done
+    # a failure from here on leaves the document units stopped: say so and start the ones that were running again
+    # (the web stack stays stopped on purpose: the database is half restored)
+    trap 'rc=$?; if [ $rc -ne 0 ]; then
+            if [ ${#was[@]} -eq 0 ] || systemctl start "${was[@]}"; then log "restore FAILED: document units were stopped; restarted them"
+            else log "restore FAILED: document units were stopped; could not restart: ${was[*]} (systemctl start them by hand)"; fi
+          fi' EXIT
+    systemctl stop $DOCS_UNITS                            # nothing writes the database or the ledger meanwhile
+    systemctl stop httpd php-fpm nextcloud-cron.timer
+    runuser -u postgres -- psql -qc "DROP DATABASE IF EXISTS nextcloud" -c "CREATE DATABASE nextcloud OWNER apache TEMPLATE template0 ENCODING 'UTF8'"
+    runuser -u postgres -- pg_restore -d nextcloud --no-owner --role=apache < "$o/nextcloud.pgdump"   # stdin: the dir is root-only
+    install -d -m 0750 -o apache -g apache /data/nextcloud "$D"
+    rsync -aHAX --numeric-ids --delete "$o/data/" "$D/"
+    rsync -aHAX --numeric-ids "$o/etc-nextcloud/" /etc/nextcloud/
+    # the ledger only onto a server that has none: a live ledger is never rolled back (verify it against the stick)
+    if [ -d "$o/chp-docs-ledger" ]; then
+      if [ -s "$LEDGER/ledger.jsonl" ]; then log "restore: kept the existing document ledger $LEDGER (not overwritten)"
+      else
+        install -d -m 0700 "$LEDGER" && rsync -aHAX --numeric-ids "$o/chp-docs-ledger/" "$LEDGER/" && restorecon -R "$LEDGER"
+        # with the ledger: the unfinished publishes it does not yet resolve (check 82 lists them again)
+        if [ -d "$o/chp-docs-unfinished" ]; then
+          install -d -m 0700 "$UNFINISHED" && rsync -aHAX --numeric-ids "$o/chp-docs-unfinished/" "$UNFINISHED/" && restorecon -R "$UNFINISHED"
+        fi
+      fi
+    fi
+    restorecon -R /data/nextcloud /etc/nextcloud
+    systemctl start php-fpm httpd nextcloud-cron.timer
+    occ maintenance:mode --off >/dev/null; occ maintenance:data-fingerprint >/dev/null
+    # data-fingerprint rewrote config.php (and the copy from the backup may differ too): its fapolicyd trust entry must
+    # equal the file again, else the nightly check alerts "trust" (lab round 3, D10). Refreshed and read back; no occ
+    # call may follow it.
+    "$CHP_SITE" documents trust || { log "restore FAILED: the fapolicyd trust entry for /etc/nextcloud/config.php was not refreshed (run chp-site documents trust)"; exit 1; }
+    trap - EXIT
+    [ ${#was[@]} -eq 0 ] || systemctl start "${was[@]}"
+    log "restored from $o" ;;
+  *) echo "usage: chp-nextcloud-backup [backup|restore DIR|keep-days]"; exit 2 ;;
+esac

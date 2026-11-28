@@ -5,13 +5,17 @@
 import hashlib
 import os
 
-from .layout import plan
 from .hosts import server_of
+from .layout import plan
 from .sitevars import ANCHOR, values
 
 
-def misc_ks(site):
-    lines = [f"timezone {site['TIMEZONE']} --utc"] + [f"timesource --ntp-server={n}" for n in site["NTP_UPSTREAM"]]
+def misc_ks(site, host, hosts):
+    """The time zone and the time source: the server takes NTP_UPSTREAM; a client takes the CHP server only (owner
+    decision 2026-11-20: workstations never sync with an outside source). client-enrol's time step (chp-site
+    time-sync) keeps chrony.conf that way after the install."""
+    src = site["NTP_UPSTREAM"] if host.role == "server" else [server_of(hosts).ip]
+    lines = [f"timezone {site['TIMEZONE']} --utc"] + [f"timesource --ntp-server={n}" for n in src]
     return "\n".join(lines) + "\n"
 
 
@@ -70,6 +74,8 @@ def zone(site, hosts, serial):
     for h in hosts:
         lines.append(f"{h.hostname:<12} IN A {h.ip}")
     lines += [f"{'idm':<12} IN A {v['SERVER_IP']}", f"{'ca':<12} IN A {v['SERVER_IP']}"]
+    if site.get("DOCUMENTS") == "yes":
+        lines.append(f"{'files':<12} IN A {v['SERVER_IP']}")
     return "\n".join(lines) + "\n"
 
 

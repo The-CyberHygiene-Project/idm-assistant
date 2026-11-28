@@ -1,0 +1,73 @@
+# Package update @VERSION@ (signed repo @REPO@): the web server refuses oversize requests to the document workflow. No reinstall.
+
+Internal test release for the CyberHygiene Project development team. Not an official Rocky Linux product (`NOTICE.txt`).
+
+This update is packages only. It is for sites that run 0.7.0, with or without 0.7.0 update 1 (the repo includes update 1's
+packages: if you have not applied it, read `0.7.0-update1/UPDATE.md` too). Only the **server** changes in this update.
+
+## What changed
+
+- **The web server now refuses an oversize request to the document workflow** (known issue P3-D6). This is the part of
+  NextCloud that takes check-out, approve and publish requests. A publish was always limited to 64 MiB by that
+  workflow app's own check, which stays. The web server's own limit in front of it never took effect. Now the web
+  server answers 413 for a workflow request over 96 MiB, and 411 for one that does not say how long it is, before
+  NextCloud reads it. `chp-site doc` always says how long its requests are. **Ordinary NextCloud file uploads (browser,
+  desktop or WebDAV) are not limited by this update** (`chp-documents` 0.1.0-16).
+
+## Apply it
+
+1. **Check this folder** as `0.7.0/VERIFY.md` describes: `SHA256SUMS.asc` against the project key, then
+   `shasum -a 256 -c SHA256SUMS`.
+
+**Choose a quiet time.** On the server, step 2 restarts the web server (`httpd`) and `php-fpm`. Anyone uploading,
+downloading or publishing at that moment is cut off and has to do it again. Tell users first.
+
+2. **Every host:** unpack the repo over the local repo as root and upgrade. The `--refresh` matters.
+
+       rm -rf /var/lib/chp/repo/*
+       tar -xzf chp-repo-@REPO@.tar.gz -C /var/lib/chp/repo --strip-components=1
+       dnf --refresh --enablerepo=chp upgrade
+
+3. **The server only: check that the new rule is working.** The upgrade restarted the web server, so the rule should be
+   active already. On the server, run this one line (it sends a harmless test request that gives no length):
+
+       . /etc/chp/documents.conf; curl -s -o /dev/null -w "%{http_code}\n" -X POST -H "Transfer-Encoding: chunked" --data x "https://$FQDN:8443/ocs/v2.php/apps/chp_ledger/api/v1/request"
+
+   **`411` means the rule is working.** `401` means it is **not** active. In that case run:
+
+       apachectl -t
+       ls /etc/httpd/conf.d/chp-nextcloud.conf.rpmnew
+
+   If the `.rpmnew` file exists, someone changed `chp-nextcloud.conf` on this site, so the upgrade did not replace it:
+   move the site's change into the new file, put it in place, and run `systemctl reload httpd`. If there is no such
+   file, run `systemctl restart httpd`. Then repeat the test line. Any other answer than `411`: stop and report it.
+
+## Expect one AIDE alert, then accept it
+
+The next daily check reports the update. Expected changes:
+
+Most entries show only a new inode or time, because the package's files were rewritten.
+
+- **changed, server only, from `chp-documents`:** `/etc/httpd/conf.d/chp-nextcloud.conf` and
+  `/usr/share/doc/chp-documents/README.md` (new content); `chp-nextcloud-login-rewrite.inc` beside it;
+  `/etc/fapolicyd/rules.d/65-chp-nextcloud.rules`; `/usr/lib/chp/chp-documents-lib.sh`; checks 77, 78, 79, 81 and 82 in
+  `/usr/lib/chp/monitor.d/`; the `chp-docs-ledger`, `chp-documents-check`, `chp-nextcloud-*` and `nextcloud-cron` units
+  in `/usr/lib/systemd/system/`; `cert-renew-nextcloud`, `nextcloud-egress-validate` and `nextcloud-httpd-stock-off` in
+  `/usr/libexec/chp/`; `/usr/sbin/chp-nextcloud-backup`; the package's other files under
+  `/usr/share/doc/chp-documents/` and `/usr/share/licenses/chp-documents/`.
+- **changed, rewritten by the upgrade:** `/etc/httpd/conf/httpd.conf`; `ssl.conf`, `autoindex.conf`, `userdir.conf` and
+  `welcome.conf` in `/etc/httpd/conf.d/`; `chp-egress.conf` in `/etc/systemd/system/httpd.service.d/` and
+  `php-fpm.service.d/` (and the first of those folders).
+- Workstations: no change from this update. Nothing is added or removed. If you are applying update 1 at the same time,
+  also expect its list, on the server and on workstations (`0.7.0-update1/UPDATE.md`).
+
+Anything outside this list was not made by this update: investigate it before accepting. Accept as the ISSO or a named
+delegate:
+
+    chp-site aide-accept --approver "Your Name" --reason "@VERSION@: document upload limit"
+
+## Known limits
+
+- The server's OpenSCAP tailoring file is still not applied by the installer's kickstart. That waits for the next ISO.
+- The other 0.7.0 known issues stand (`docs/release/0.7.0-known-issues.md`).
+- **Proved on VMs only.**

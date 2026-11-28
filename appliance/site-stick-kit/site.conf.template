@@ -20,7 +20,8 @@ GATEWAY=
 # Upstream DNS servers the server forwards to (IPv4, comma separated). May be left empty. Example: 1.1.1.1, 9.9.9.9
 DNS_FORWARDERS=
 
-# Time source(s): IPv4 addresses or host names, comma separated. Example: 192.168.10.1
+# Time source(s) for the CHP server: IPv4 addresses or host names, comma separated. Example: 192.168.10.1
+# The server serves time to SUBNET; workstations take time from the server only.
 NTP_UPSTREAM=
 
 # Time zone name. Example: America/Chicago  (or UTC)
@@ -62,3 +63,22 @@ SECURITY_ADDONS=no
 # It is read once, when the add-on is first enabled; to change it later, edit ALERT_LEVEL in /etc/chp/security.conf on
 # the server, then: systemctl restart chp-wazuh-alerts
 SECURITY_ALERT_LEVEL=10
+
+# Optional (0.7.0 on): the document server (Nextcloud, at https://files.<your domain>:8443). yes = the server may run it:
+# an administrator turns it on with chp-site documents enable on the server (a Kanidm admin session and the site
+# stick are needed); it is not set up at first boot. no (default) = the same as before. yes needs SECURITY_ADDONS=yes.
+DOCUMENTS=no
+# Optional: days of nightly document-server backups kept (1-365, default 14).
+DOCUMENTS_BACKUP_DAYS=14
+
+# Optional (0.7.0 on): controlled documents (SSP, POA&M, policies, procedures, ...) are published only after an
+# approval. The ISSO's Kanidm account name (used only to override when nobody else can approve), and the Kanidm account
+# names of the approvers, comma separated. Each must be an existing Kanidm account; the ISSO may not also be an
+# approver. Empty = approvals are refused until set.
+DOC_ISSO_ACCOUNT=
+DOC_APPROVER_ACCOUNTS=
+# Optional: the CUI marking values printed on controlled CUI documents (1-128 characters each), never typed per file.
+# "Controlled by" (your organisation and office), the default CUI category, and the point of contact.
+CUI_CONTROLLED_BY=
+CUI_CATEGORY=
+CUI_POC=

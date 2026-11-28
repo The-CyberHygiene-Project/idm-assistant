@@ -12,6 +12,7 @@
 #   ga        ISO Plan 4b: the second factor (bootstrap, enrol, logins, scratch codes, row 36, break-glass, refusals)
 #   (Plan 4a's `ops` stage is not copied: `ga` superseded it in Plan 4b)
 #   negtrust  Review Focus 1 on iso5-cli2: a wrong CA_ROOT_SHA256 pin is refused, the right one restores the anchor
+#   wazuh-on-neg  negative for wazuh-on's bind check: stray /backup/wazuh over /var/ossec must print "no:" (run in Plan 2's lab rebuild)
 #   scan      Plan 5a gate 3: OpenSCAP CUI (dc2 tailoring) on the three PRISTINE hosts -> lab/iso5/scan-results/
 #   adapter   Plan 5b: LAB ADAPTER after this install's scan (sudo rule, pins, idm_admin secret)
 #   nvram / snapspike / golden   Plan 5b: qcow2 NVRAM, vTPM snapshot spike, golden snapshots + reset check
@@ -79,7 +80,7 @@ enrolled_checks() {   # enrolled_checks VM IP LABEL: the checks every enrolled h
   check "$3: sshd methods (user / chpadmin)" "$(Rh "$1" "$2" 'for u in alice chpadmin; do sshd -T -C user=$u,host=x,addr=1.1.1.1 | awk "\$1==\"authenticationmethods\"{print \$2}"; done | tr "\n" " "')" "publickey,keyboard-interactive:pam publickey "
   check "$3: unixd token 600 root" "$(Rh "$1" "$2" 'stat -c "%a %U" /etc/kanidm/token')" "600 root"
   check "$3: chp_kanidm loaded, socket dir labelled" "$(Rh "$1" "$2" 'semodule -l | grep -c "^chp_kanidm"; ls -Zd /run/kanidm-unixd | grep -c kanidm_unixd_var_run_t' | tr '\n' ' ')" "1 1 "
-  check "$3: fapolicyd no denials" "$(Rh "$1" "$2" 'ausearch --input-logs -m FANOTIFY </dev/null 2>/dev/null | grep -c type=FANOTIFY')" "0"
+  check "$3: fapolicyd no denials (--check-status counter)" "$(Rh "$1" "$2" 'fapolicyd-cli --check-status 2>/dev/null | awk "/^Denied accesses:/ {print \$3}"')" "0"
   check "$3: SELinux no AVC since boot" "$(Rh "$1" "$2" 'ausearch --input-logs -m AVC -ts boot </dev/null 2>/dev/null | grep -c type=AVC')" "0"
   # ISSO 2026-10-10 scan fixes: boot-loader password (hashed) and Rocky's release key in the rpm database
   check "$3: boot-loader password set" "$(Rh "$1" "$2" 'grep -c "^GRUB2_PASSWORD=grub.pbkdf2.sha512.10000." /boot/grub2/user.cfg')" "1"
@@ -124,7 +125,7 @@ case ${1:-} in
     check "row 37: no escrow written for the refused install" "$(A "sudo bash /tmp/iso2/stick.sh has $STICK escrow/iso5-srv.txt && echo yes || echo no")" "no"
     A "sudo rm -rf $TR" ;;
   server)
-    out=$(A "sudo DISK_GB=${DISK_GB:-120} bash /tmp/iso2/install-iso.sh $SRV 52:54:00:c4:05:50 2 $STICK 1 $ISO '' --keep-stick")
+    out=$(A "sudo DISK_GB=${DISK_GB:-120} MEM_MB=${MEM_MB:-4096} bash /tmp/iso2/install-iso.sh $SRV 52:54:00:c4:05:50 2 $STICK 1 $ISO '' --keep-stick")
     [[ $out == *"BOOTED: inst.ks=hd:LABEL=CHP-LAB-EL9:/chp/ks/server.ks"* && $out == *"INSTALLED and started $SRV"* ]] \
       && pass "$SRV: installed from the ISO (menu entry chosen, nothing typed)" || { fail "$SRV: install" "$out"; exit 1; }
     out=$(A "sudo bash /tmp/iso2/unlock.sh $SRV $STICK $SRV")
@@ -166,7 +167,7 @@ case ${1:-} in
       want=1; [[ $1 == "$SRV" ]] && want=2   # the server also runs client-enrol for itself (its step does nothing)
       check "$1: security step done" "$(Rh "$1" "$2" 'ls /var/lib/chp/firstboot/security.done /var/lib/chp/firstboot/client-security.done 2>/dev/null | wc -l')" "$want"
       check "$1: 0 Wazuh SELinux denials" "$(Rh "$1" "$2" 'ausearch -m AVC --input-logs 2>/dev/null | grep denied | grep -v kanidm_unixd | grep -c denied')" "0"
-      check "$1: 0 fapolicyd denials" "$(Rh "$1" "$2" 'ausearch -m FANOTIFY --input-logs 2>/dev/null | grep -c type=FANOTIFY')" "0"
+      check "$1: 0 fapolicyd denials (--check-status counter)" "$(Rh "$1" "$2" 'fapolicyd-cli --check-status 2>/dev/null | awk "/^Denied accesses:/ {print \$3}"')" "0"
       check "$1: AIDE baseline includes Wazuh (no Wazuh path in the next check)" "$(Rh "$1" "$2" 'systemctl start chp-aide-check; while systemctl is-active -q chp-aide-check; do sleep 5; done; grep -c -E "^(added|changed|removed)?.*(/var/ossec|wazuh)" "$(sed -n s/^REPORT=//p /var/lib/chp/aide/last-result)"')" "0"
     done
     for h in "$C1 $C1IP" "$C2 $C2IP"; do set -- $h
@@ -174,6 +175,14 @@ case ${1:-} in
       check "$1: agent upgrade module off" "$(Rh "$1" "$2" 'grep -c "Module Agent Upgrade started" /var/ossec/logs/ossec.log')" "0"
     done
     check "USBGuard allow events only from export-client (server)" "$(Rv 'journalctl -u usbguard --no-pager | grep -ci "allow"')" "$(Rv 'journalctl -t chp-site --no-pager | grep -c "export-client\|stick allowed"')" ;;
+  wazuh-on-neg) # negative for the wazuh-on bind-mount check: a stray /backup/wazuh over /var/ossec must print "no:". Runs on the live server ($SRV): it STOPS wazuh-manager, bind-mounts the stray dir over /var/ossec, reads findmnt, unmounts and RESTARTS wazuh-manager; an EXIT trap unmounts if ssh drops (cleared only after a successful umount; a failed umount is loud)
+    r=$(Rv 'mkdir -p /backup/wazuh; systemctl stop wazuh-manager; m=0; mount --bind /backup/wazuh /var/ossec && m=1; [ "$m" = 1 ] || { systemctl start wazuh-manager; echo "no mount made"; exit 0; }; trap "umount /var/ossec 2>/dev/null; systemctl start wazuh-manager" EXIT; if mountpoint -q /data; then e="$(findmnt -no SOURCE /data)[/wazuh]"; else e="$(findmnt -no SOURCE -T /srv)[/srv/wazuh]"; fi; [ "$(findmnt -no SOURCE /var/ossec)" = "$e" ] && echo match || echo "no: $(findmnt -no SOURCE /var/ossec) want $e"; if umount /var/ossec; then trap - EXIT; systemctl start wazuh-manager; rmdir /backup/wazuh 2>/dev/null; else echo "FAILED: umount /var/ossec (stray bind may be left; the EXIT trap retries it)"; exit 1; fi')
+    # chp-wazuh-alerts Requires= wazuh-manager: the stop above stopped it and a start of the manager does not bring it back
+    Rv 'systemctl start chp-wazuh-alerts' >/dev/null
+    check "chp-wazuh-alerts running again after the negative" "$(Rv 'systemctl is-active chp-wazuh-alerts')" "active"
+    # FAILED goes to STDOUT (Rh drops stderr); any FAILED line fails the check whatever the first line says
+    bad=$(printf '%s\n' "$r" | grep -m1 '^FAILED')
+    check "stray /backup/wazuh bind is NOT accepted (prints no:) and cleaned up (no FAILED line)" "${bad:-$(printf %s "$r" | head -n1 | cut -c1-3)}" "no:" ;;
   aidepeek)     # read-only: the Wazuh paths in each host's latest AIDE report (paths only, no hashes)
     for h in "$SRV $SIP" "$C1 $C1IP" "$C2 $C2IP"; do set -- $h; echo "== $1"
       Rh "$1" "$2" 'R=$(sed -n s/^REPORT=//p /var/lib/chp/aide/last-result); grep -E "(/var/ossec|wazuh)" "$R" | grep -v "^ *$" | sed -E "s/ +/ /g" | cut -c1-100 | head -25'
@@ -215,7 +224,7 @@ case ${1:-} in
     fi ;;
   client1|client2)
     if [[ $1 == client1 ]]; then VM=$C1; IP=$C1IP; MAC=52:54:00:c4:05:51; else VM=$C2; IP=$C2IP; MAC=52:54:00:c4:05:52; fi
-    out=$(A "sudo DISK_GB=${DISK_GB:-120} bash /tmp/iso2/install-iso.sh $VM $MAC 3 $STICK 1 $ISO '' --keep-stick")
+    out=$(A "sudo DISK_GB=${DISK_GB:-120} MEM_MB=${MEM_MB:-4096} bash /tmp/iso2/install-iso.sh $VM $MAC 3 $STICK 1 $ISO '' --keep-stick")
     [[ $out == *"BOOTED: inst.ks=hd:LABEL=CHP-LAB-EL9:/chp/ks/client.ks"* && $out == *"INSTALLED and started $VM"* ]] \
       && pass "$VM: installed from the ISO (menu entry chosen, nothing typed; stick: client.conf + its token)" || { fail "$VM: install" "$out"; exit 1; }
     out=$(A "sudo bash /tmp/iso2/unlock.sh $VM $STICK $VM")
@@ -357,7 +366,7 @@ case ${1:-} in
     Rv 'kanidm logout -D idm_admin' >/dev/null
     for v in "$SRV $SIP" "$C1 $C1IP" "$C2 $C2IP"; do set -- $v
       check "$1: monitors quiet" "$(Rh "$1" "$2" '/usr/libexec/chp/monitor >/dev/null; echo $?')" "0"
-      check "$1: fapolicyd 0 / AVC 0" "$(Rh "$1" "$2" 'ausearch --input-logs -m FANOTIFY </dev/null 2>/dev/null | grep -c type=FANOTIFY; ausearch --input-logs -m AVC -ts boot </dev/null 2>/dev/null | grep -c type=AVC' | tr '\n' ' ')" "0 0 "
+      check "$1: fapolicyd 0 / AVC 0" "$(Rh "$1" "$2" 'fapolicyd-cli --check-status 2>/dev/null | awk "/^Denied accesses:/ {print \$3}"; ausearch --input-logs -m AVC -ts boot </dev/null 2>/dev/null | grep -c type=AVC' | tr '\n' ' ')" "0 0 "
     done
     A "sudo rm -f /tmp/iso2/*.ga" ;;
   negtrust)

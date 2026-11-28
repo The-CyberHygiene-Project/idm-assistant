@@ -4,6 +4,7 @@
 """Where the daily reviews live (review spec §4): one folder per day, root-only, FROZEN once written (never rebuilt),
 kept 365 days; catch-up after downtime builds each missing day once. The ledger and the stick-head record are never
 pruned."""
+import fcntl
 import hashlib
 import json
 import os
@@ -117,16 +118,27 @@ def show(*, root=Path("/"), day=None):
     return p.read_text()
 
 
-def nightly(*, root=Path("/"), today, site, hosts, alerts, now):
-    """The timer's job: build every missing day (frozen), then remove reports older than a year."""
+def nightly(*, root=Path("/"), today, site, hosts, alerts, now, doc_ledger=None):
+    """The timer's job: build every missing day (frozen), then remove reports older than a year. Only one build runs at
+    a time (flock on .build.lock); a second caller returns None without writing. doc_ledger: the document ledger's
+    verified entries (or its error), for the publications and overrides rows (Plan 3 Task 9)."""
     from . import review_report as rr
 
     def make(day):
-        data = rr.build(day, alerts=alerts, hosts=hosts, site=site, now=now, previous=previous(root=root, day=day))
+        data = rr.build(day, alerts=alerts, hosts=hosts, site=site, now=now, previous=previous(root=root, day=day),
+                        doc_ledger=doc_ledger, signed=_signed_with_ledger(root))
         return data, rr.render_md(data), rr.render_html(data)
 
-    built = build_missing(root=root, today=today, make=make)
-    prune(root=root, today=today)
+    base = _dir(root)
+    base.mkdir(parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+    with open(base / ".build.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return None                                     # another build holds the lock: it writes, we do not
+        built = build_missing(root=root, today=today, make=make)
+        prune(root=root, today=today)
     return built
 
 
@@ -156,11 +168,26 @@ def _signed(root):
     return out
 
 
+def _signed_with_ledger(root):
+    """The signed days whose report listed the document overrides from a verified ledger (data ledger_ok true; Task 9
+    review I3). A day signed while the ledger did not verify, or built before the flag existed, never moves the
+    overrides' "since" past it."""
+    out = []
+    for d in sorted(_signed(root)):
+        try:
+            if json.loads((_dir(root) / d / "data.json").read_text()).get("ledger_ok") is True:
+                out.append(d)
+        except (OSError, ValueError, AttributeError):
+            continue
+    return out
+
+
 def monitor_lines(*, root=Path("/"), today, now, tz, verify_problems, immediate_items, security_since=None):
     """Monitor 75's lines (spec §6): yesterday's review missing (after 01:00), a review unsigned for 2 days, the latest
     review's attention items (once per day), a ledger problem, and the 'at once' items."""
     from datetime import datetime
     from zoneinfo import ZoneInfo
+    from .review_report import _cell         # untrusted alert text must not add ALERT lines
     lines, base = [], _dir(root)
     days = _days(root)
     yesterday = today - timedelta(days=1)
@@ -176,19 +203,23 @@ def monitor_lines(*, root=Path("/"), today, now, tz, verify_problems, immediate_
     if waiting:
         lines.append(f"ALERT {len(waiting)} daily review(s) have waited more than 2 days for a sign-off "
                      f"({', '.join(waiting[:5])}{' ...' if len(waiting) > 5 else ''}): chp-site review sign")
-    if days:
-        latest = days[-1].isoformat()
-        marker = base / f".alerted-{latest}"
-        if not marker.exists():
-            try:
-                att = json.loads((base / latest / "data.json").read_text()).get("attention", [])
-            except (OSError, ValueError):
-                att = []
-            lines += [f"ALERT review {latest}: {a['host']}: {a['item']}: {a['detail']}" for a in att]
-            fd = os.open(marker, os.O_WRONLY | os.O_CREAT, 0o600)
-            os.close(fd)
+    for day in days:                                     # catch-up: every day without a marker alerts once
+        if (today - day).days > CATCH_UP:
+            continue                                     # older than any catch-up window: never a new day
+        name = day.isoformat()
+        marker = base / f".alerted-{name}"
+        if marker.exists():
+            continue
+        try:
+            att = json.loads((base / name / "data.json").read_text()).get("attention", [])
+        except (OSError, ValueError):
+            att = []
+        lines += [f"ALERT review {name}: {_cell(a['host'])}: {_cell(a['item'])}: {_cell(a['detail'])}" for a in att]
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.close(fd)
     if verify_problems:
         lines.append(f"ALERT the review ledger check failed: {verify_problems[0]}"
                      + (f" (+{len(verify_problems) - 1} more; chp-site review verify)" if len(verify_problems) > 1 else ""))
-    lines += [f"ALERT {i['host']}: {i['item']}: {i['detail']} (within 7 days of expiry)" for i in immediate_items]
+    lines += [f"ALERT {_cell(i['host'])}: {_cell(i['item'])}: {_cell(i['detail'])} (within 7 days of expiry)"
+              for i in immediate_items]
     return lines or ["OK daily review: built, signed, nothing waiting"]

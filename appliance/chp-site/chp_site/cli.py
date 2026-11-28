@@ -2,7 +2,9 @@
 # Not an official Rocky Linux product.
 # Rocky Linux is a trademark of the Rocky Enterprise Software Foundation.
 """chp-site command line: validate | pre | verify-repo | get | render | export-client | onboard | revoke | unexpire |
-aide-accept | aide-pin | aide-verify-pin | stick-pin-hash | docs | security | alerts | wazuh-forward."""
+aide-accept | aide-pin | aide-verify-pin | stick-pin-hash | docs | security | documents | alerts | wazuh-forward |
+doc-ledger | doc (the workstation's controlled-document commands) | onlyoffice (the workstation's editor and gates) |
+time-sync (chrony for the host's role)."""
 import argparse
 import os
 import sys
@@ -105,6 +107,11 @@ def _export_to(a, site, hosts, text, pem, pub, stick):
     wk = move_wazuh_keys(pending / "wazuh", stick, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())) \
         if (pending / "wazuh").is_dir() else []
     print("Wazuh agent keys moved to the stick: " + ", ".join(wk) if wk else "no Wazuh agent keys pending")
+    from .escrow import move_documents_secrets          # ISO 0.7.0: the NextCloud break-glass secret, if pending
+    ds = move_documents_secrets(pending / "documents", stick, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())) \
+        if (pending / "documents").is_dir() else []
+    if ds:
+        print("NextCloud break-glass secret moved to the stick: escrow/" + ", ".join(f"{x}.secret" for x in ds))
     from . import aide
     base = aide.read_record(aide.STATE / "baseline")
     if base.get("DB_SHA512"):
@@ -282,6 +289,35 @@ def _security(a):
     return 0
 
 
+def _documents(a):
+    import subprocess
+    from . import documents
+    from .kanidm import Kanidm
+    from .usbstick import site_stick
+    if a.action == "status":
+        print("\n".join(documents.status(Path("/"), subprocess.run)))
+        return 0
+    if a.action == "check":                              # nightly (chp-documents-check.timer): tag check + canary
+        lines = documents.check(Path("/"), subprocess.run)
+        print("\n".join(lines))
+        return 1 if any(x.startswith("ALERT") for x in lines) else 0
+    if a.action == "trust":                              # config.php's fapolicyd trust entry = the file (restore, D10)
+        print("\n".join(documents.trust(Path("/"), subprocess.run)))
+        return 0
+    if a.action == "canary-off":                         # ExecStopPost of the check: canary account off, tokens gone
+        print("\n".join(documents.canary_off(Path("/"), documents.occ_run)))
+        return 0
+    site, hosts = _load(a.site)
+    me = next((h for h in hosts if h.hostname == _host()), None)
+    if me is None:
+        raise SiteError(f"this host ({_host()}) is not in the hosts table")
+    k = Kanidm(a.as_)
+    with site_stick(getattr(a, "stick", None)) as s:     # USBGuard: ONLY the pinned stick, temporarily
+        done = documents.enable(me.hostname, site, hosts, run=subprocess.run, occ=documents.occ_run, kanidm=k, stick=s)
+    print("\n".join(f"- {x}" for x in done))
+    return 0
+
+
 def _alerts(a):
     import time
     from . import wazuh_alerts as wa
@@ -346,11 +382,39 @@ def _yara_scan(a):
 
 
 def _day(text):
+    import re
     from datetime import date
     try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):     # 3.11+ fromisoformat also takes 20261107 and ISO weeks
+            raise ValueError(text)
         return date.fromisoformat(text)
     except ValueError:
         raise SiteError("--date must be YYYY-MM-DD") from None
+
+
+def _site_today(site, now):
+    """Today's date in the site's TIMEZONE (UTC when unset): one definition for review build and monitor."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return datetime.fromtimestamp(now, ZoneInfo(site.get("TIMEZONE") or "UTC")).date()
+
+
+DOCS_CONF = "/etc/chp/documents.conf"
+
+
+def _doc_ledger_rows():
+    """The daily review's view of the document ledger (Plan 3 Task 9): None when documents are off on this host,
+    else its verified entries, or the reason it does not verify (a row then says so; check 82 alerts it)."""
+    from . import doc_ledger as dl
+    ledger = dl.BASE / "ledger" / "ledger.jsonl"
+    if not (os.path.exists(DOCS_CONF) or ledger.exists()):
+        return None
+    try:
+        return {"entries": dl.read_shared(ledger, dl.BASE / "ledger" / "ledger.head")}
+    except dl.LedgerError as e:
+        return {"error": str(e)[:300]}
+    except OSError as e:
+        return {"error": f"could not read {ledger} ({e.strerror or e})"}
 
 
 def _review(a):
@@ -361,10 +425,13 @@ def _review(a):
     from . import review_host as rh
     from . import review_sys as rs
     if a.action == "host-record":
-        rec = rh.host_record(host=socket.gethostname(), now=time.time(), run=subprocess.run,
+        now = time.time()
+        rec = rh.host_record(host=socket.gethostname(), now=now, run=subprocess.run,
                              sys_summary=rs.today(subprocess.run))
         if a.append:
             rh.append(rec)
+            if "documents" in json.loads(rec["chp_review"]["body"]):
+                rh.docs_cursor_save(Path("/"), now)
         else:
             print(json.dumps(rec, separators=(",", ":")))
         return 0
@@ -379,9 +446,18 @@ def _review(a):
         now = time.time()
         from zoneinfo import ZoneInfo
         from datetime import datetime
-        today = datetime.fromtimestamp(now, ZoneInfo(site.get("TIMEZONE") or "UTC")).date()
-        alerts = wa.load_alerts("/var/ossec/logs/alerts", now - (st.CATCH_UP + 2) * 86400)
-        built = st.nightly(today=today, site=site, hosts=hosts, alerts=alerts, now=now)
+        today = _site_today(site, now)
+        zone = ZoneInfo(site.get("TIMEZONE") or "UTC")
+        missing = st.missing_days(today=today)
+        if missing:                                      # only from the earliest missing day, minus a day of margin
+            first = datetime(missing[0].year, missing[0].month, missing[0].day, tzinfo=zone).timestamp()
+            alerts = wa.load_alerts("/var/ossec/logs/alerts", first - 86400)
+        else:
+            alerts = []
+        built = st.nightly(today=today, site=site, hosts=hosts, alerts=alerts, now=now, doc_ledger=_doc_ledger_rows())
+        if built is None:
+            print("another review build is running; nothing written by this one")
+            return 0
         print("built " + (", ".join(d.isoformat() for d in built) if built else "nothing (every day is built)"))
         return 0
     if a.action == "sign":
@@ -411,9 +487,7 @@ def _review(a):
         site, hosts = _load(a.site)
         now = time.time()
         imm = st.immediate(site=site, hosts=hosts, alerts=wa.load_alerts("/var/ossec/logs/alerts", now - 86400), now=now)
-        from zoneinfo import ZoneInfo
-        from datetime import datetime
-        today = datetime.fromtimestamp(now, ZoneInfo(site.get("TIMEZONE") or "UTC")).date()
+        today = _site_today(site, now)
         try:
             since = os.stat("/etc/chp/security.conf").st_mtime
         except OSError:
@@ -433,18 +507,33 @@ def _review(a):
         from . import review_ledger as rl
         from . import usbstick
         if a.action == "export":
+            from . import doc_ledger as dl
             with usbstick.site_stick(a.stick if isinstance(a.stick, str) else None) as s:
                 r = rl.export(s, now=time.time())
+                # the document ledger's head rides along with the same export (Plan 3), once it exists
+                d = dl.export(s, dl.Ctx(site={}, conf={}, store=None)) if (dl.BASE / "ledger" / "ledger.jsonl").exists() \
+                    else None
             print(f"exported {len(r['days'])} review(s); ledger head {r['head'][0]} written to the stick (review/heads.txt)"
                   + ("" if not r["problems"] else f"; {len(r['problems'])} PROBLEM(S): see review/verify.txt"))
-            return 1 if r["problems"] else 0
+            if d is not None:
+                print(f"document ledger head {d['head'][0]} written to the stick (docs-ledger/heads.txt)"
+                      + ("" if not d["problems"] else "; PROBLEM: see docs-ledger/verify.txt"))
+            return 1 if r["problems"] or (d is not None and d["problems"]) else 0
         chain = rl.verify(rl._path("/"))
         problems = list(chain)
         anchor = None
         if a.stick:
-            with usbstick.site_stick(a.stick if isinstance(a.stick, str) else None) as s:
-                hp = s / "review" / "heads.txt"
-                heads = hp.read_text() if hp.exists() else ""
+            try:
+                with usbstick.site_stick(a.stick if isinstance(a.stick, str) else None) as s:
+                    hp = s / "review" / "heads.txt"
+                    heads = hp.read_text() if hp.exists() else ""
+            except SiteError as err:                    # the server chain verdict is still worth having
+                for p in problems:
+                    print(p if a.quiet else f"PROBLEM: {p}")
+                if not problems and not a.quiet:
+                    print("chain OK; kept reports match")
+                print(f"site stick not present ({err}); stick anchor NOT checked")
+                return 2
             anchor = rl.verify_heads(rl._path("/"), heads) if heads else ["the stick has no review/heads.txt yet "
                                                                            "(export once to anchor the ledger)"]
             problems += anchor
@@ -462,6 +551,132 @@ def _review(a):
             print(f"stick anchor OK ({len(heads.splitlines())} head{'s' if len(heads.splitlines()) != 1 else ''})")
         return 1 if problems else 0
     raise SiteError(f"review {a.action}: not available")
+
+
+def _doc_ledger(a):
+    """chp-site doc-ledger process|verify|export|purge-quarantine (Plan 3 Task 4). verify: 0 OK, 1 a problem, 2 the
+    site stick asked for but not present (review verify's exit codes)."""
+    from . import doc_ledger as L
+    from . import usbstick
+    if a.action == "process":                    # never a restart storm: a set-up failure empties the spool (11a 6a)
+        rs, err = L.run_process()
+        if err is not None:
+            print(f"chp-site doc-ledger could not start ({err}): {len(rs)} request(s) answered retry (nothing "
+                  "recorded) and removed from the spool")
+            return 0
+        n = {s: sum(r.state == s for r in rs) for s in ("done", "refused", "retry")}
+        print(f"processed {len(rs)} request(s): {n['done']} done, {n['refused']} refused, {n['retry']} to retry")
+        return 0
+    ctx = L.Ctx.system()
+    if a.action == "purge-quarantine":
+        print(f"removed {L.purge_quarantine(ctx)} quarantine record(s)")
+        return 0
+    if a.action == "pending":    # monitor check 82: 0 none, 1 some (PENDING lines), 2 cannot tell, 3 busy (not checked)
+        try:
+            ps = L.pending(ctx)
+        except L.LedgerBusy as err:
+            print(f"BUSY: {err}")
+            return 3
+        except L.LedgerError as err:
+            print(f"PROBLEM: {err}")
+            return 2
+        except OSError as err:                       # never a traceback: exit 1 would read as "some pending" (round 2)
+            print(f"PROBLEM: the unfinished-publish check could not read its files ({err})")
+            return 2
+        for p in ps:
+            print("PENDING " + L.pending_text(p))
+        if not ps:
+            print("OK no unfinished publish")
+        return 1 if ps else 0
+    if a.action == "resolve":
+        from . import audit
+        if L.os.geteuid() != 0:
+            raise SiteError("doc-ledger resolve must run as root (sudo)")
+        if not a.request_id or not (a.reason or "").strip():
+            raise SiteError("doc-ledger resolve needs the request id and --reason \"what was checked and done\"")
+        try:
+            e = L.resolve(ctx, a.request_id, a.reason, operator=audit.operator(), records=L.journal_records())
+        except OSError as err:
+            print(f"chp-site: doc-ledger resolve could not read or write its files ({err}); nothing was resolved",
+                  file=sys.stderr)
+            return 2
+        audit.record("doc-ledger-resolve", {"request_id": a.request_id, "reason": a.reason, "entry": e["seq"]})
+        print(f"resolved {a.request_id} (ledger entry {e['seq']})")
+        return 0
+    stick = a.stick if isinstance(a.stick, str) else None
+    if a.action == "export":
+        with usbstick.site_stick(stick) as s:
+            r = L.export(s, ctx)
+        print(f"document ledger head {r['head'][0]} written to the stick (docs-ledger/heads.txt)"
+              + ("" if not r["problems"] else f"; PROBLEM: {r['problems'][0]}"))
+        return 1 if r["problems"] else 0
+    heads = None
+    if a.stick:
+        try:
+            with usbstick.site_stick(stick) as s:
+                hp = s / "docs-ledger" / "heads.txt"
+                heads = hp.read_text() if hp.exists() else ""
+        except SiteError as err:
+            L.verify(ctx.ledger, ctx.head, None)
+            print(f"site stick not present ({err}); stick anchor NOT checked")
+            return 2
+        if not heads:
+            L.verify(ctx.ledger, ctx.head, None)
+            print("PROBLEM: the stick has no docs-ledger/heads.txt yet (export once to anchor the ledger)")
+            return 1
+    try:
+        return L.verify(ctx.ledger, ctx.head, heads)
+    except OSError as err:                           # e.g. the ledger replaced by a symlink (O_NOFOLLOW: ELOOP)
+        print(f"PROBLEM: the document ledger could not be read ({err})")
+        return 2
+
+
+def _onlyoffice(a):
+    """chp-site onlyoffice enable|sweep|egress-render|egress-lockdown|egress-recovered (Plan 3 Task 8, Task 13a; root):
+    the workstation's editor and its gates."""
+    import subprocess
+    from . import onlyoffice as oo
+    if os.geteuid() != 0:
+        raise SiteError(f"onlyoffice {a.action}: run as root")
+    if a.action == "sweep":
+        oo.sweep(run=subprocess.run)
+        return 0
+    if a.action == "egress-render":                      # a failure is one alertable stderr line, exit 1
+        return oo.egress_render(Path("/"), lambda: _load(a.site), run=subprocess.run)
+    if a.action == "egress-lockdown":                    # P3-D7: the lock-down unit records when and why
+        return oo.egress_lockdown(Path("/"))
+    if a.action == "egress-recovered":                   # P3-D7: one recovery line once the link (and agent) is back
+        return oo.egress_recovered(Path("/"), run=subprocess.run)
+    site, hosts = _load(a.site)
+    me = next((h for h in hosts if h.hostname == _host()), None)
+    if me is None:
+        raise SiteError(f"this host ({_host()}) is not in the hosts table")
+    print("\n".join(f"- {x}" for x in oo.enable(me, site, hosts, run=subprocess.run)))
+    return 0
+
+
+def _time_sync(a):
+    """chp-site time-sync --role server|client (Task 12; root): chrony for the role, and on the server the 123/udp rule
+    for the site subnet. The role must be this host's role in the hosts table."""
+    import subprocess
+    from . import timesync
+    if os.geteuid() != 0:
+        raise SiteError("time-sync: run as root")
+    site, hosts = _load(a.site)
+    me = next((h for h in hosts if h.hostname == _host()), None)
+    if me is None:
+        raise SiteError(f"this host ({_host()}) is not in the hosts table")
+    if me.role != a.role:
+        raise SiteError(f"time-sync: this host ({me.hostname}) is a {me.role} in the hosts table, not a {a.role}")
+    print("\n".join(f"- {x}" for x in timesync.apply(Path("/"), a.role, site, hosts, run=subprocess.run)))
+    return 0
+
+
+def _doc(a):
+    """chp-site doc ... (Plan 3 Task 6): the workstation's controlled-document commands (exit 0 done, 1 refused or
+    problems found, 2 a plain refusal before anything was sent, 3 pending: run the same command again)."""
+    from . import doc
+    return doc.run(a)
 
 
 def main(argv=None):
@@ -520,6 +735,12 @@ def main(argv=None):
     se = sub.add_parser("security", help="security add-on: enable Wazuh on this host (server first), or show status")
     se.add_argument("action", choices=("enable", "status")); se.add_argument("--stick"); se.add_argument("--site", default="/etc/chp")
     se.add_argument("--firstboot", action="store_true", help="first boot: no site stick (keys via the pending folder / the staged key)")
+    dm = sub.add_parser("documents", help="document server (NextCloud) on the CHP server: enable (DOCUMENTS=yes; "
+                                          "after security enable; with the site stick), show status, or run the "
+                                          "nightly tag check and share canary (check; canary-off switches the canary account off; trust "
+                                          "refreshes config.php's fapolicyd trust entry, e.g. after a backup restore)")
+    dm.add_argument("action", choices=("enable", "status", "check", "canary-off", "trust")); dm.add_argument("--stick"); dm.add_argument("--site", default="/etc/chp")
+    dm.add_argument("--as", dest="as_", default="idm_admin", help="your Kanidm admin session (kanidm login -D NAME)")
     al = sub.add_parser("alerts", help="summarise Wazuh alerts by host and rule (server; root)")
     al.add_argument("--since", default="24h"); al.add_argument("--level", type=int, default=7)
     sub.add_parser("wazuh-forward", help="(service) send important Wazuh alerts to the log and ALERT_HOOK")
@@ -527,6 +748,26 @@ def main(argv=None):
                                            "5 min), every local file system (--full), or one PATH; alert only")
     ys_.add_argument("path", nargs="?"); ys_.add_argument("--wazuh", action="store_true"); ys_.add_argument("--full", action="store_true")
     ys_.add_argument("--recent", action="store_true", help="(every 5 min) files changed in the watched folders")
+    dl = sub.add_parser("doc-ledger", help="(documents server; root) the controlled-document ledger: process the spool "
+                                           "(chp-docs-ledger.service), verify it (--stick: against the site stick's "
+                                           "heads), export it to the site stick, purge the quarantine, list "
+                                           "unfinished publishes (pending), or resolve one after checking the area")
+    dl.add_argument("action", choices=("process", "verify", "export", "purge-quarantine", "pending", "resolve"))
+    dl.add_argument("request_id", nargs="?", help="resolve: the request id that doc-ledger pending printed")
+    dl.add_argument("--reason", help="resolve: what the ISSO checked and did (one line)")
+    dl.add_argument("--stick", nargs="?", const=True, help="verify/export: the pinned site stick (or a folder, for tests)")
+    from . import doc as _docmod
+    _docmod.add_parser(sub)
+    oo_ = sub.add_parser("onlyoffice", help="(workstation; root) the editor: enable (DOCUMENTS=yes; installs "
+                                            "chp-onlyoffice, egress table, sweep timer, linger off), sweep (the "
+                                            "hourly autosave sweep), egress-render (the egress table's addresses), "
+                                            "egress-lockdown / egress-recovered (the lock-down's record and its "
+                                            "recovery line)")
+    oo_.add_argument("action", choices=("enable", "sweep", "egress-render", "egress-lockdown", "egress-recovered"))
+    oo_.add_argument("--site", default="/etc/chp")
+    ts = sub.add_parser("time-sync", help="(root) chrony for this host's role: the server serves the site subnet "
+                                          "only (123/udp); a workstation takes time from the server only")
+    ts.add_argument("--role", required=True, choices=("server", "client")); ts.add_argument("--site", default="/etc/chp")
     rv = sub.add_parser("review", help="(security add-on) the ISSO's daily security review")
     rv.add_argument("action", nargs="?", default="show", choices=("show", "build", "sign", "export", "verify", "now", "monitor", "host-record"))
     rv.add_argument("--date", dest="date_list", action="append", help="YYYY-MM-DD; show: one (default the latest); "
@@ -546,7 +787,8 @@ def main(argv=None):
          "ga-enrol": _ga_enrol,
          "aide-accept": _aide_accept, "aide-pin": _aide_pin, "aide-verify-pin": _aide_verify_pin,
          "stick-pin-hash": _stick_pin_hash, "docs": _docs,
-         "security": _security, "alerts": _alerts, "wazuh-forward": _wazuh_forward, "yara-scan": _yara_scan, "review": _review}[a.cmd](a)
+         "security": _security, "documents": _documents, "alerts": _alerts, "wazuh-forward": _wazuh_forward, "yara-scan": _yara_scan, "review": _review,
+         "doc-ledger": _doc_ledger, "doc": _doc, "onlyoffice": _onlyoffice, "time-sync": _time_sync}[a.cmd](a)
         if isinstance(rc, int):
             return rc                      # a handler's own exit status (pam-test: 0 ok, 1 refused)
     except SiteError as err:
