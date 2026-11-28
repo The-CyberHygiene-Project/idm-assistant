@@ -112,7 +112,7 @@ def test_monitor_checks_and_units_in_spec():
     for n in ("77-nextcloud-services.sh", "78-nextcloud-cert.sh", "79-nextcloud-egress.sh", "81-documents-tags.sh",
               "82-docs-ledger.sh"):
         assert f"/usr/lib/chp/monitor.d/{n}" in SPEC.replace("%{_prefix}", "/usr")
-    assert "Requires:" in SPEC and "nextcloud-chp" in SPEC and "Release:        14.chp%{?dist}" in SPEC
+    assert "Requires:" in SPEC and "nextcloud-chp" in SPEC and "Release:        15.chp%{?dist}" in SPEC
     for p in ("/etc/chp/nextcloud-egress-addr.nft", "/etc/httpd/conf.d/chp-nextcloud-lan.inc", "/etc/pki/nextcloud"):
         assert p in SPEC.split("%install")[0], p      # rendered paths documented in %description
     assert (D / "README.md").exists() and "CUI" in (D / "README.md").read_text()
@@ -122,7 +122,7 @@ def test_spec_scriptlets_state_dir_and_backup_umask():
     assert "%systemd_post chp-nextcloud-egress.service" in SPEC and "%systemd_preun" in SPEC
     assert "%systemd_postun_with_restart chp-nextcloud-egress.service" in SPEC
     assert re.search(r"%triggerin -- httpd, mod_ssl\n.*nextcloud-httpd-stock-off", SPEC)
-    assert "/var/lib/chp/documents" in SPEC.replace("%{_sharedstatedir}", "/var/lib") and "Release:        14.chp" in SPEC
+    assert "/var/lib/chp/documents" in SPEC.replace("%{_sharedstatedir}", "/var/lib") and "Release:        15.chp" in SPEC
     assert "UMask=0077" in t("chp-nextcloud-backup.service")
     assert "chmod 0700 \"$docs_sd\"" in t("chp-documents-lib.sh") and "/var/lib/chp/documents" in t("chp-documents-lib.sh")
 
@@ -284,6 +284,7 @@ def test_ledger_route_body_limit_covers_the_publish_cap_and_nothing_else():     
     guard = ["RewriteCond %{HTTP:Transfer-Encoding} !^$", route + "[R=411,L]",
              "RewriteCond %{REQUEST_METHOD} ^(POST|PUT|PATCH)$", "RewriteCond %{HTTP:Content-Length} ^$",
              route + "[R=411,L]",
+             "RewriteCond %{HTTP:Content-Length} ^[0-9]{10,}$ [OR]",       # -gt is 32-bit: 2147483648 slipped past
              "RewriteCond %{HTTP:Content-Length} -gt100663296", route + "[R=413,L]"]
     i = live.index("RewriteEngine On")
     assert live[i + 1:i + 1 + len(guard)] == guard                      # first rules of the vhost: nothing runs before

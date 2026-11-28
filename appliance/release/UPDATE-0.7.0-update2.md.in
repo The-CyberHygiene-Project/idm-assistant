@@ -11,7 +11,7 @@ packages: if you have not applied it, read `0.7.0-update1/UPDATE.md` too). Only 
   limited to 64 MiB by NextCloud's own check, which stays. The web server's own limit never took effect. Now it answers
   413 for a request to the workflow over 96 MiB, and 411 for one that does not say how long it is, before NextCloud
   reads it. `chp-site doc` always says how long its requests are. Other NextCloud uploads are not affected
-  (`chp-documents` 0.1.0-14).
+  (`chp-documents` 0.1.0-15).
 
 ## Apply it
 
@@ -23,9 +23,15 @@ packages: if you have not applied it, read `0.7.0-update1/UPDATE.md` too). Only 
        tar -xzf chp-repo-@REPO@.tar.gz -C /var/lib/chp/repo --strip-components=1
        dnf --refresh --enablerepo=chp upgrade
 
-3. **The server only:** make the web server read the new rules. The rules are not active until you do.
+3. **The server only:** the upgrade restarts the web server, so the new rules are active at once. Check that the
+   upgrade replaced the web server's NextCloud settings:
 
-       apachectl -t && systemctl reload httpd
+       apachectl -t
+       ls /etc/httpd/conf.d/chp-nextcloud.conf.rpmnew
+
+   "No such file or directory" is the good answer. If the `.rpmnew` file exists, someone changed
+   `chp-nextcloud.conf` on this site, and the new rules are **not** active: move the site's change into the new file,
+   put it in place, and run `systemctl reload httpd`.
 
 ## Expect one AIDE alert, then accept it
 

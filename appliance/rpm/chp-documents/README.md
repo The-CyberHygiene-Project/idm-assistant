@@ -30,7 +30,7 @@ restart. A stray group on CUI, FCI or Archive is removed together with its ACL r
   refuses anything larger with 413 before it spools anything: the app's own 64 MiB check stays. httpd refuses first:
   rewrite rules in `chp-nextcloud.conf` answer 413 on `/ocs/v[12].php/apps/chp_ledger/` when the declared length is
   over 96 MiB, and 411 when no length is declared (chunked, or a POST/PUT/PATCH without Content-Length). This replaces
-  `LimitRequestBody`, which never took effect under the php-fpm handler (P3-D6). After a package update, reload httpd.
+  `LimitRequestBody`, which never took effect under the php-fpm handler (P3-D6). A package upgrade restarts httpd (it is bound to the egress unit).
 * **Egress.** Table `inet chp_nextcloud_egress` matches the socket owner `apache`: loopback and the server address
   only, port 53 refused (`CHP-NC-EGRESS-DNS`), everything else logged `CHP-NC-EGRESS` and rejected. The unit saves a
   address file is `include`d by nft, so `nextcloud-egress-validate` insists it is one valid IPv4 line equal to
