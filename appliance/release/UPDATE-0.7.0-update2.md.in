@@ -18,6 +18,7 @@ packages: if you have not applied it, read `0.7.0-update1/UPDATE.md` too). Only 
 
 1. **Check this folder** as `0.7.0/VERIFY.md` describes: `SHA256SUMS.asc` against the project key, then
    `shasum -a 256 -c SHA256SUMS`.
+
 **Choose a quiet time.** On the server, step 2 restarts the web server (`httpd`) and `php-fpm`. Anyone uploading,
 downloading or publishing at that moment is cut off and has to do it again. Tell users first.
 
