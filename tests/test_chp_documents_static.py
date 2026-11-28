@@ -112,7 +112,7 @@ def test_monitor_checks_and_units_in_spec():
     for n in ("77-nextcloud-services.sh", "78-nextcloud-cert.sh", "79-nextcloud-egress.sh", "81-documents-tags.sh",
               "82-docs-ledger.sh"):
         assert f"/usr/lib/chp/monitor.d/{n}" in SPEC.replace("%{_prefix}", "/usr")
-    assert "Requires:" in SPEC and "nextcloud-chp" in SPEC and "Release:        13.chp%{?dist}" in SPEC
+    assert "Requires:" in SPEC and "nextcloud-chp" in SPEC and "Release:        14.chp%{?dist}" in SPEC
     for p in ("/etc/chp/nextcloud-egress-addr.nft", "/etc/httpd/conf.d/chp-nextcloud-lan.inc", "/etc/pki/nextcloud"):
         assert p in SPEC.split("%install")[0], p      # rendered paths documented in %description
     assert (D / "README.md").exists() and "CUI" in (D / "README.md").read_text()
@@ -122,7 +122,7 @@ def test_spec_scriptlets_state_dir_and_backup_umask():
     assert "%systemd_post chp-nextcloud-egress.service" in SPEC and "%systemd_preun" in SPEC
     assert "%systemd_postun_with_restart chp-nextcloud-egress.service" in SPEC
     assert re.search(r"%triggerin -- httpd, mod_ssl\n.*nextcloud-httpd-stock-off", SPEC)
-    assert "/var/lib/chp/documents" in SPEC.replace("%{_sharedstatedir}", "/var/lib") and "Release:        13.chp" in SPEC
+    assert "/var/lib/chp/documents" in SPEC.replace("%{_sharedstatedir}", "/var/lib") and "Release:        14.chp" in SPEC
     assert "UMask=0077" in t("chp-nextcloud-backup.service")
     assert "chmod 0700 \"$docs_sd\"" in t("chp-documents-lib.sh") and "/var/lib/chp/documents" in t("chp-documents-lib.sh")
 
@@ -272,28 +272,26 @@ def test_d10_restore_refreshes_the_config_php_trust_entry_after_its_last_occ_cal
     assert "chp-site documents trust" in readme
 
 
-def test_ledger_route_body_limit_covers_the_publish_cap_and_nothing_else():          # Plan 3 Task 11a item 1
+def test_ledger_route_body_limit_covers_the_publish_cap_and_nothing_else():          # P3-D6, 0.7.0-update2
     """chp_ledger's publish carries content + pdf_content as base64, together at most 64 MiB decoded (MAX_CONTENT):
-    4/3 of that is 85.33 MiB of base64 (MAX_B64), plus a few kB of JSON. 96 MiB leaves ~10 MiB of headroom.
-    Task 13a (P3-D6, ruling): the <LocationMatch> placement did not stop a 97 MiB body in the lab (php-fpm answered);
-    the limit is now an <If> on the request URI at vhost level (merged last, after <Location> and the FilesMatch php
-    handler). Whether httpd stops the body there is a LIVE item; the app's own 64 MiB check is the control."""
+    4/3 of that is 85.33 MiB of base64 (MAX_B64), plus a few kB of JSON. 96 MiB leaves ~10 MiB of headroom. httpd's own
+    LimitRequestBody never took effect under the php-fpm handler (<LocationMatch> and <If> both tried in the lab), so
+    server rewrite rules refuse the request before PHP gets it: no declared length 411, too long 413."""
     c = t("nextcloud-httpd.conf")
-    m = re.search(r'<If "%\{REQUEST_URI\} =~ m#\^/ocs/v\[12\]\\\.php/apps/chp_ledger/#">\s*(.*?)\s*</If>', c, re.S)
-    assert m, "the chp_ledger OCS route needs its own LimitRequestBody section"
-    body = [ln for ln in m.group(1).splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    assert [ln.split() for ln in body] == [["LimitRequestBody", str(96 << 20)]]       # nothing else (no Require: the LAN rule stays)
-    limit = 96 << 20
+    live = [ln.strip() for ln in c.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    assert not any(ln.startswith(("LimitRequestBody", "<If ", "<LocationMatch")) for ln in live)
+    route = r"RewriteRule ^/ocs/v[12]\.php/apps/chp_ledger/ - "
+    guard = ["RewriteCond %{HTTP:Transfer-Encoding} !^$", route + "[R=411,L]",
+             "RewriteCond %{REQUEST_METHOD} ^(POST|PUT|PATCH)$", "RewriteCond %{HTTP:Content-Length} ^$",
+             route + "[R=411,L]",
+             "RewriteCond %{HTTP:Content-Length} -gt100663296", route + "[R=413,L]"]
+    i = live.index("RewriteEngine On")
+    assert live[i + 1:i + 1 + len(guard)] == guard                      # first rules of the vhost: nothing runs before
+    assert live.index("Include /etc/httpd/conf.d/chp-nextcloud-login-rewrite.inc") == i + 1 + len(guard)
     max_b64 = 4 * -(-(64 << 20) // 3)
-    assert max_b64 == 89478488 and max_b64 + (1 << 20) < limit                          # the cap fits with room for the JSON
-    # inside the vhost and after the LAN <Location "/"> and the php handler (this one adds only the limit)
-    vh = c.index("<VirtualHost *:8443>")
-    assert vh < c.index('<Location "/">') < c.index("<FilesMatch") < m.start() < c.index("</VirtualHost>")
-    live = "\n".join(ln for ln in c.replace(m.group(0), "").splitlines() if not ln.strip().startswith("#"))
-    assert "LimitRequestBody" not in live and "<LocationMatch" not in live
-    # the guide does not claim httpd stops the body: the app's check is the control
+    assert max_b64 == 89478488 and max_b64 + (1 << 20) < 100663296 == 96 << 20   # the cap fits with room for the JSON
     readme = " ".join(t("README.md").split())
-    assert "the app's own 64 MiB check is the control" in readme
+    assert "the app's own 64 MiB check stays" in readme and "413" in readme and "411" in readme
     php = (D.parent / "nextcloud-chp/chp_ledger/lib/Controller/LedgerController.php").read_text()
     assert "MAX_B64 = 89478488;" in php and "MAX_CONTENT = 67108864;" in php
 

@@ -1,6 +1,6 @@
 Name:           chp-documents
 Version:        0.1.0
-Release:        13.chp%{?dist}
+Release:        14.chp%{?dist}
 Summary:        CyberHygiene documents role: NextCloud units, egress containment, web/PHP config, backup, cert renewal, nightly tag check, checks 77-79 and 81
 License:        Apache-2.0
 Vendor:         The CyberHygiene Project
@@ -175,6 +175,11 @@ if [ -x /usr/sbin/fagenrules ]; then /usr/sbin/fagenrules --load >/dev/null 2>&1
 %dir %attr(0700,root,root) %{_localstatedir}/lib/chp-docs/unfinished
 
 %changelog
+* Sat Nov 28 2026 The CyberHygiene Project - 0.1.0-14.chp
+- P3-D6: rewrite rules in chp-nextcloud.conf refuse an oversize request on the chp_ledger route (413 over 96 MiB, 411
+  without a declared length) before PHP gets it; the LimitRequestBody section that never took effect is removed.
+  Reload httpd after the update.
+
 * Sun Nov 22 2026 The CyberHygiene Project - 0.1.0-13.chp
 - ISO 0.7.0 Plan 3 Task 14b: the nightly backup releases the ledger lock before exit 75 and first in its EXIT trap,
   writes status FAILED before any occ call, and bounds the trap's occ maintenance:mode --off (timeout 300; a failure

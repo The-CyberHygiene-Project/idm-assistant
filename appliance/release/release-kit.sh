@@ -72,6 +72,8 @@ Internal test images for the CyberHygiene Project development team. Not an offic
 | `site-stick-kit-0.7.0/` | the site-stick kit for 0.7.0 (guide section: controlled documents; POA&M seed rows T-08 to T-16; `runbooks/`) | `site-stick-kit-0.7.0/SITE-STICK.md` |
 | `0.7.0-update1/` | package update: `chp-templates` as a signed release, POA&M seed numbers T-08 to T-16 confirmed by the owner, the ISSO override alert always names the person and the document (P3-D16), no nightly false alert about `config.php` | `0.7.0-update1/UPDATE.md` |
 | `site-stick-kit-0.7.0-update1/` | the site-stick kit for 0.7.0 update 1 (POA&M seed rows without the "pending" notice) | `site-stick-kit-0.7.0-update1/SITE-STICK.md` |
+| `0.7.0-update2/` | package update: the web server refuses an oversize upload to the document workflow before NextCloud reads it (P3-D6); server only | `0.7.0-update2/UPDATE.md` |
+| `site-stick-kit-0.7.0-update2/` | the site-stick kit for 0.7.0 update 2 | `site-stick-kit-0.7.0-update2/SITE-STICK.md` |
 
 Each folder has its own `SHA256SUMS` and `SHA256SUMS.asc`, signed with the project release key. Check a folder as its
 release's `VERIFY.md` describes before you use anything in it.

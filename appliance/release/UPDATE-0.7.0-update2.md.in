@@ -1,0 +1,44 @@
+# Package update @VERSION@ (signed repo @REPO@): the web server refuses oversize document uploads. No reinstall.
+
+Internal test release for the CyberHygiene Project development team. Not an official Rocky Linux product (`NOTICE.txt`).
+
+This update is packages only. It is for sites that run 0.7.0, with or without 0.7.0 update 1 (the repo includes update 1's
+packages: if you have not applied it, read `0.7.0-update1/UPDATE.md` too). Only the **server** changes in this update.
+
+## What changed
+
+- **The web server now refuses an oversize upload to the document workflow** (known issue P3-D6). A publish was always
+  limited to 64 MiB by NextCloud's own check, which stays. The web server's own limit never took effect. Now it answers
+  413 for a request to the workflow over 96 MiB, and 411 for one that does not say how long it is, before NextCloud
+  reads it. `chp-site doc` always says how long its requests are. Other NextCloud uploads are not affected
+  (`chp-documents` 0.1.0-14).
+
+## Apply it
+
+1. **Check this folder** as `0.7.0/VERIFY.md` describes: `SHA256SUMS.asc` against the project key, then
+   `shasum -a 256 -c SHA256SUMS`.
+2. **Every host:** unpack the repo over the local repo as root and upgrade. The `--refresh` matters.
+
+       rm -rf /var/lib/chp/repo/*
+       tar -xzf chp-repo-@REPO@.tar.gz -C /var/lib/chp/repo --strip-components=1
+       dnf --refresh --enablerepo=chp upgrade
+
+3. **The server only:** make the web server read the new rules. The rules are not active until you do.
+
+       apachectl -t && systemctl reload httpd
+
+## Expect one AIDE alert, then accept it
+
+The next daily check reports the update. Expected changes:
+@AIDE-LIST@
+
+Anything outside this list was not made by this update: investigate it before accepting. Accept as the ISSO or a named
+delegate:
+
+    chp-site aide-accept --approver "Your Name" --reason "@VERSION@: document upload limit"
+
+## Known limits
+
+- The server's OpenSCAP tailoring file is still not applied by the installer's kickstart. That waits for the next ISO.
+- The other 0.7.0 known issues stand (`docs/release/0.7.0-known-issues.md`).
+- **Proved on VMs only.**
